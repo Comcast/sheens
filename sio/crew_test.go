@@ -29,6 +29,89 @@ import (
 	"github.com/jsccast/yaml"
 )
 
+func TestTimerResultSnapshot(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &Crew{Conf: &CrewConf{Ctl: core.DefaultControl}, in: make(chan interface{})}
+	if err := c.init(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	add := func(id, duration string) *Changed {
+		t.Helper()
+		msg := map[string]interface{}{
+			"to": TimersMachine,
+			"makeTimer": map[string]interface{}{
+				"id": id, "in": duration, "msg": "tick",
+			},
+		}
+		r, err := c.ProcessMsg(ctx, msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Changed[TimersMachine]
+	}
+	first := add("later", "1h")
+	before := JS(first)
+	second := add("now", "0s")
+	if first == nil || second == nil {
+		t.Fatal("missing timer changes")
+	}
+	if after := JS(first); before != after {
+		t.Fatalf("earlier timer result changed from %s to %s", before, after)
+	}
+
+	select {
+	case msg := <-c.in:
+		r, err := c.ProcessMsg(ctx, msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := r.Changed[TimersMachine]; got == nil || JS(got.State.Bs) != JS(first.State.Bs) {
+			t.Fatalf("expected only the pending timer after expiry, got %s", JS(got))
+		}
+		restored := NewTimers(nil)
+		if err := restored.withMap(second.State.Bs["timers"]); err != nil {
+			t.Fatal(err)
+		}
+		if len(restored.Map) != 2 || restored.Map["now"] == nil {
+			t.Fatalf("lost timer from saved state: %s", JS(second))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timer did not fire")
+	}
+}
+
+func TestTimerQueuedExpiryKeepsReplacement(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &Crew{Conf: &CrewConf{Ctl: core.DefaultControl}, in: make(chan interface{})}
+	if err := c.init(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.timers.Add(ctx, "id", "old", 0); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case msg := <-c.in:
+		if err := c.timers.Cancel(ctx, "id"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.timers.Add(ctx, "id", "new", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.ProcessMsg(ctx, msg); err != nil {
+			t.Fatal(err)
+		}
+		if entry := c.timers.Map["id"]; entry == nil || entry.Msg != "new" {
+			t.Fatalf("queued expiry removed replacement: %v", entry)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timer did not fire")
+	}
+}
+
 func TestCrew(t *testing.T) {
 
 	specPath := "../specs"

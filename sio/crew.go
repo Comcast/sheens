@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io/ioutil"
 	"log"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -125,7 +126,22 @@ func (c *Crew) init(ctx context.Context) error {
 	c.previous = make(map[string]string, 8)
 
 	f := func(ctx context.Context, te *TimerEntry) {
-		c.in <- te.Msg
+		// Remove the timer in the crew loop, alongside other machine changes.
+		fire := func(c *Crew) interface{} {
+			ts := te.timers
+			ts.Lock()
+			defer ts.Unlock()
+			// A queued expiry must not delete a replacement with the same ID.
+			if ts.Map[te.Id] == te {
+				delete(ts.Map, te.Id)
+				ts.changed()
+			}
+			return te.Msg
+		}
+		select {
+		case c.in <- fire:
+		case <-ctx.Done():
+		}
 	}
 	c.timers = NewTimers(f)
 	c.timers.c = c
@@ -331,6 +347,13 @@ func (c *Crew) GetChanged(ctx context.Context) (map[string]*Changed, error) {
 
 		if change.State != nil {
 			ched.State = change.State.Copy()
+			// State.Copy only copies the outer bindings. The output coupling
+			// can still be encoding this result when the next timer changes.
+			if mid == TimersMachine {
+				if timers, ok := ched.State.Bs["timers"].(map[string]*TimerEntry); ok {
+					ched.State.Bs["timers"] = maps.Clone(timers)
+				}
+			}
 		}
 
 		if change.SpecSrc != nil {
