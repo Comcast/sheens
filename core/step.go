@@ -16,6 +16,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 
 	. "github.com/Comcast/sheens/match"
 )
@@ -270,7 +271,7 @@ func (s *Spec) Step(ctx context.Context, st *State, pending interface{}, c *Cont
 	stride.From = st.Copy()
 
 	if haveAction {
-		e, err = n.Action.Exec(ctx, bs, props)
+		e, err = n.Action.Exec(ctx, executionBindings(bs), props)
 		if e != nil {
 			stride.AddEvents(e.Events)
 			if e.Bs == nil {
@@ -490,7 +491,7 @@ func (b *Branch) try(ctx context.Context, bs Bindings, against interface{}, prop
 				"guardingWith": candidate,
 			})
 
-			exe, err := b.Guard.Exec(ctx, candidate, props)
+			exe, err := b.Guard.Exec(ctx, executionBindings(candidate), props)
 
 			if exe != nil {
 				ts.Add(exe.Events.Traces.Messages...)
@@ -704,4 +705,53 @@ func (s *Spec) Walk(ctx context.Context, st *State, pendings []interface{}, c *C
 	walked.Remaining = pendings
 
 	return walked, nil
+}
+
+// executionBindings isolates the JSON objects and arrays that actions and
+// guards can mutate. Keep opaque Go values intact, including numeric types
+// that a JSON round trip would convert to float64.
+func executionBindings(bs Bindings) Bindings {
+	type identity struct {
+		ptr    uintptr
+		length int // -1 for a map; slices can share a start but differ in length
+	}
+	seen := make(map[identity]interface{})
+	var clone func(interface{}) interface{}
+	clone = func(v interface{}) interface{} {
+		switch x := v.(type) {
+		case Bindings:
+			return Bindings(clone(map[string]interface{}(x)).(map[string]interface{}))
+		case map[string]interface{}:
+			if x == nil {
+				return x
+			}
+			key := identity{reflect.ValueOf(x).Pointer(), -1}
+			if prev, ok := seen[key]; ok {
+				return prev
+			}
+			out := make(map[string]interface{}, len(x))
+			seen[key] = out
+			for k, val := range x {
+				out[k] = clone(val)
+			}
+			return out
+		case []interface{}:
+			if x == nil {
+				return x
+			}
+			key := identity{reflect.ValueOf(x).Pointer(), len(x)}
+			if prev, ok := seen[key]; ok {
+				return prev
+			}
+			out := make([]interface{}, len(x))
+			seen[key] = out
+			for i, val := range x {
+				out[i] = clone(val)
+			}
+			return out
+		default:
+			return v
+		}
+	}
+	return clone(bs).(Bindings)
 }
