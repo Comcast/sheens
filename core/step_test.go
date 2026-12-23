@@ -592,3 +592,69 @@ func TestActionStuck(t *testing.T) {
 		t.Fatal("Walked.To is nil")
 	}
 }
+
+func TestActionIsolatesBindings(t *testing.T) {
+	ctx := context.Background()
+	spec := &Spec{Nodes: map[string]*Node{
+		"start": {
+			Action: &FuncAction{F: func(_ context.Context, bs Bindings, _ StepProps) (*Execution, error) {
+				bs["?data"].([]interface{})[0].(map[string]interface{})["n"] = 2
+				bs["?data"].([]interface{})[1] = "new"
+				return NewExecution(bs), nil
+			}},
+			Branches: &Branches{Branches: []*Branch{{Target: "end"}}},
+		},
+		"end": {},
+	}}
+	if err := spec.Compile(ctx, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	st := &State{NodeName: "start", Bs: Bindings{"?data": []interface{}{map[string]interface{}{"n": 1}, "old"}}}
+	stride, err := spec.Step(ctx, st, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, previous := range []*State{st, stride.From} {
+		data := previous.Bs["?data"].([]interface{})
+		if data[0].(map[string]interface{})["n"] != 1 || data[1] != "old" {
+			t.Fatalf("action changed previous bindings: %v", data)
+		}
+	}
+	data := stride.To.Bs["?data"].([]interface{})
+	if data[0].(map[string]interface{})["n"] != 2 || data[1] != "new" {
+		t.Fatalf("action result lost: %v", data)
+	}
+}
+
+func TestRejectedGuardIsolatesBindings(t *testing.T) {
+	b := &Branch{Guard: &FuncAction{F: func(_ context.Context, bs Bindings, _ StepProps) (*Execution, error) {
+		bs["?data"].(map[string]interface{})["n"] = 2
+		return NewExecution(nil), nil
+	}}}
+	data := map[string]interface{}{"n": 1}
+	next, _, err := b.try(context.Background(), Bindings{"?data": data}, nil, nil)
+	if err != nil || next != nil {
+		t.Fatalf("expected guard rejection, got %v, %v", next, err)
+	}
+	if data["n"] != 1 {
+		t.Fatalf("rejected guard leaked its mutation: %v", data)
+	}
+}
+
+func TestExecutionBindingsPreservesSharedValuesAndCycles(t *testing.T) {
+	child := map[string]interface{}{"n": 1}
+	items := []interface{}{child, nil}
+	items[1] = items
+	input := Bindings{"?child": child, "?items": items}
+	input["?self"] = input
+
+	copied := executionBindings(input)
+	copied["?self"].(Bindings)["?added"] = true
+	if copied["?added"] != true || input["?added"] != nil {
+		t.Fatal("self-reference did not stay within the copy")
+	}
+	copied["?items"].([]interface{})[1].([]interface{})[0].(map[string]interface{})["n"] = 2
+	if copied["?child"].(map[string]interface{})["n"] != 2 || child["n"] != 1 {
+		t.Fatal("shared object did not stay within the copy")
+	}
+}
