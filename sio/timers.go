@@ -144,12 +144,6 @@ func (te *TimerEntry) run(ctx context.Context) error {
 	case <-t.C:
 		te.timers.c.Logf("Firing timer '%s'", te.Id)
 		te.timers.Emitter(ctx, te)
-		te.timers.Lock()
-		delete(te.timers.Map, te.Id)
-		te.timers.Unlock()
-		te.timers.c.Lock()
-		te.timers.changed()
-		te.timers.c.Unlock()
 	case <-te.Ctl:
 		te.timers.c.Logf("Canceling timer '%s'", te.Id)
 	case <-ctx.Done():
